@@ -54,8 +54,16 @@ class FakeSlack:
         self.member = member
         self.posts: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []
+        self.history_error: Exception | None = None
         self._n = 0
         self.canvas = MagicMock()
+
+    def get_conversation_history(self, channel_id: str) -> tuple[dict[str, Any], ...]:
+        """Return the channel history seeded by the test, or raise if asked to."""
+        if self.history_error is not None:
+            raise self.history_error
+        return tuple(self.history)
 
     def get_conversation_info(self, channel_id: str) -> dict[str, Any]:
         """Return channel info with the bot membership flag."""
@@ -228,6 +236,35 @@ def test_live_indexes_existing_spokes_without_posting(tmp_path: Path, engine: En
     slack.canvas.ensure_index_canvas.assert_called_once_with("C02PR101SGH")
     indexed = slack.canvas.index_batch.call_args.args[0]
     assert [(asset.entity_id, asset.name, asset.permalink) for asset in indexed.assets] == [(1, "a", "https://slack.example/archives/C02PR101SGH/p9")]
+
+
+def test_live_skips_asset_a_person_already_threaded(tmp_path: Path, engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An asset whose ShotGrid link is in a hand-posted channel message is skipped, recorded, and not re-posted."""
+    slack = FakeSlack()
+    slack.history = [
+        {
+            "ts": "1794964684.683869",
+            "text": "*RED Team Prop*\n:threadparrot: *Asset:* <https://respawn.shotgunstudio.com/detail/Asset/1|a> (ShotGrid ID: 1)",
+            "blocks": [],
+        }
+    ]
+    result = _run(tmp_path, engine, slack, _job(assets=(MintGroupAsset(1, "a", f"{URL}1", (JB,), (), None),)), monkeypatch)
+    assert result["assets"][0]["outcome"] == "skipped"
+    assert result["assets"][0]["permalink"].endswith("p1794964684683869")
+    assert slack.posts == []
+    season = json.loads((tmp_path / "slack_threads" / "S32.json").read_text(encoding="utf-8"))
+    assert season["assets"]["1"]["thread_ts"] == "1794964684.683869"
+    assert season["assets"]["1"]["channel_id"] == "C02PR101SGH"
+
+
+def test_live_channel_scan_failure_posts_nothing(tmp_path: Path, engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the channel cannot be read, the job fails before posting rather than risk a duplicate."""
+    slack = FakeSlack()
+    slack.history_error = RuntimeError("ratelimited")
+    result = _run(tmp_path, engine, slack, _job(assets=(MintGroupAsset(1, "a", f"{URL}1", (JB,), (), None),)), monkeypatch)
+    assert result["status"] == "failed"
+    assert "could not check channel for existing threads" in result["error"]
+    assert slack.posts == []
 
 
 def test_test_mode_plain_names_and_test_folder(tmp_path: Path, engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
