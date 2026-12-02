@@ -1,0 +1,92 @@
+"""tests for the share status file and the heartbeat loop."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from datetime import datetime, timezone
+import threading
+from unittest.mock import patch
+
+import pytest
+
+from red_team_prop_threader import status_heartbeat
+from red_team_prop_threader.status_heartbeat import app_version, write_status, run_heartbeat_loop
+
+
+def test_write_status_replaces_the_file(tmp_path: Path) -> None:
+    """A rewrite replaces the previous contents and leaves no temp file."""
+    path = tmp_path / "threader-status.json"
+    path.write_text("partial", encoding="utf-8")
+    moment = datetime(2026, 10, 30, 17, 0, tzinfo=timezone.utc)
+
+    record = write_status(path, now=moment, host="EAV1089717", version_text="1.2.5", pid=42)
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert record.host == "EAV1089717"
+    assert payload == {"status": "ok", "host": "EAV1089717", "version": "1.2.5", "pid": 42, "checked_at": "2026-10-30T17:00:00+00:00"}
+    assert list(tmp_path.glob(".threader-status.*.tmp")) == []
+
+
+def test_write_status_does_not_create_a_missing_share(tmp_path: Path) -> None:
+    """A missing share directory is left missing."""
+    path = tmp_path / "not-there" / "threader-status.json"
+    with pytest.raises(FileNotFoundError):
+        write_status(path)
+    assert not path.parent.exists()
+
+
+def test_write_status_rejects_a_naive_clock() -> None:
+    """A naive timestamp is rejected before any file is written."""
+    with pytest.raises(ValueError, match="timezone-aware"):
+        write_status(Path("unused.json"), now=datetime(2026, 10, 30, 17, 0))
+
+
+def test_app_version_matches_the_version_file() -> None:
+    """The reported version is the VERSION file shipped with this checkout."""
+    version_file = Path(__file__).resolve().parents[1] / "VERSION"
+    assert app_version() == version_file.read_text(encoding="utf-8").strip()
+
+
+def test_app_version_uses_package_metadata_without_a_checkout_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installed metadata is used when this checkout has no VERSION file."""
+    monkeypatch.setattr(status_heartbeat, "_read_version_file", lambda path: None)
+    monkeypatch.setattr(status_heartbeat, "version", lambda name: "9.9.9")
+    assert app_version() == "9.9.9"
+
+
+def test_app_version_is_unknown_when_nothing_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing checkout and package metadata report unknown."""
+    monkeypatch.setattr(status_heartbeat, "_read_version_file", lambda path: None)
+
+    def missing(name: str) -> str:
+        raise status_heartbeat.PackageNotFoundError
+
+    monkeypatch.setattr(status_heartbeat, "version", missing)
+    assert app_version() == "unknown"
+
+
+def test_loop_logs_a_write_failure_and_stops(tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed rewrite is logged and the loop waits for the next interval."""
+    # alembic's fileConfig (run by test_repositories) disables already-imported loggers
+    monkeypatch.setattr(status_heartbeat._LOG, "disabled", False)
+    path = tmp_path / "absent" / "threader-status.json"
+    stop = threading.Event()
+
+    def fail(target: Path) -> None:
+        stop.set()
+        raise OSError("share offline")
+
+    with caplog.at_level(logging.WARNING), patch("red_team_prop_threader.status_heartbeat.write_status", side_effect=fail):
+        run_heartbeat_loop(path, 30, stop)
+
+    assert "share offline" in caplog.text
+    assert not path.parent.exists()
+
+
+def test_loop_interval_zero_does_not_write(tmp_path: Path) -> None:
+    """A zero interval returns without creating the status file."""
+    path = tmp_path / "threader-status.json"
+    run_heartbeat_loop(path, 0)
+    assert not path.exists()

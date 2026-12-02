@@ -1,0 +1,157 @@
+"""rewrite a status file on the reviewprep share so other machines can see the bot."""
+
+from __future__ import annotations
+
+import os
+import json
+import socket
+import logging
+from pathlib import Path
+from datetime import datetime, timezone
+import threading
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
+
+
+__all__ = ("StatusHeartbeat", "app_version", "heartbeat_path", "run_heartbeat_loop", "write_status")
+
+_LOG = logging.getLogger(__name__)
+_PACKAGE_NAME = "red-team-prop-threader"
+_STATUS_FILENAME = "threader-status.json"
+
+
+def heartbeat_path(share_root: str) -> Path:
+    """Return the status file path for a reviewprep share root.
+
+    Args:
+        share_root: directory that already holds sg card link files.
+
+    Returns:
+        Path: ``threader-status.json`` inside that directory.
+    """
+    return Path(share_root) / _STATUS_FILENAME
+
+
+def _read_version_file(path: Path) -> str | None:
+    """Return the stripped contents of a version file, if it exists.
+
+    Args:
+        path: candidate VERSION file.
+
+    Returns:
+        str | None: the version text, or None when the file is missing or blank.
+    """
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").strip()
+    return text or None
+
+
+def app_version() -> str:
+    """Return the version the status file should report.
+
+    A checkout's VERSION file wins over installed package metadata, which can
+    stay at 0.0.0 until the project is reinstalled.
+
+    Returns:
+        str: the checkout or distribution version, or ``unknown`` when neither is available.
+    """
+    checkout = _read_version_file(Path(__file__).resolve().parents[2] / "VERSION")
+    if checkout is not None:
+        return checkout
+    try:
+        return version(_PACKAGE_NAME)
+    except PackageNotFoundError:
+        return "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class StatusHeartbeat:
+    """one rewrite of the share status file."""
+
+    status: str
+    host: str
+    version: str
+    pid: int
+    checked_at: str
+
+    def as_dict(self) -> dict[str, object]:
+        """Return the json object written to the share.
+
+        Returns:
+            dict[str, object]: status fields in a stable order.
+        """
+        return {"status": self.status, "host": self.host, "version": self.version, "pid": self.pid, "checked_at": self.checked_at}
+
+
+def write_status(
+    path: Path, *, now: datetime | None = None, host: str | None = None, version_text: str | None = None, pid: int | None = None
+) -> StatusHeartbeat:
+    """Atomically replace the status file.
+
+    The parent directory must already exist. This does not create the share.
+
+    Args:
+        path: destination json file.
+        now: timezone-aware timestamp. defaults to the current utc time.
+        host: machine name. defaults to this computer's hostname.
+        version_text: reported version. defaults to the installed package version.
+        pid: process id. defaults to this process.
+
+    Returns:
+        StatusHeartbeat: the record that was written.
+
+    Raises:
+        ValueError: if ``now`` is naive.
+        OSError: if the parent directory is missing or the replace fails.
+    """
+    moment = now if now is not None else datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    record = StatusHeartbeat(
+        status="ok",
+        host=host if host is not None else socket.gethostname(),
+        version=version_text if version_text is not None else app_version(),
+        pid=os.getpid() if pid is None else pid,
+        checked_at=moment.astimezone(timezone.utc).isoformat(timespec="seconds"),
+    )
+    if not path.parent.is_dir():
+        raise FileNotFoundError(f"status directory does not exist: {path.parent}")
+
+    # replace the previous file so a reader never sees a partial write
+    temporary = path.with_name(f".threader-status.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(record.as_dict(), indent=2) + "\n", encoding="utf-8")
+    try:
+        temporary.replace(path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+    return record
+
+
+def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event | None = None) -> None:
+    """Rewrite the status file until stopped.
+
+    The first rewrite happens immediately. A failed write is logged and retried
+    on the next interval. The share directory is not created.
+
+    Args:
+        path: destination json file.
+        interval_seconds: seconds between rewrites. ``0`` returns without writing.
+        stop: event that ends the loop. defaults to an event that is never set.
+
+    Raises:
+        ValueError: if ``interval_seconds`` is negative.
+    """
+    if interval_seconds < 0:
+        raise ValueError("interval_seconds must be >= 0")
+    if interval_seconds == 0:
+        return
+    gate = stop if stop is not None else threading.Event()
+    while not gate.is_set():
+        try:
+            write_status(path)
+        except OSError as exc:
+            _LOG.warning("status heartbeat write failed: %s", exc)
+        if gate.wait(interval_seconds):
+            return
