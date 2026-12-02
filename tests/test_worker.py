@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from red_team_prop_threader.jobs import ExecutionResult
 from red_team_prop_threader.config import Settings
 from red_team_prop_threader.worker import UtcClock, main, run_forever
 from red_team_prop_threader.repositories import BatchStatus
+from red_team_prop_threader.status_heartbeat import PollClock
+
+
+if TYPE_CHECKING:
+    from datetime import datetime
+    from collections.abc import Iterator
 
 
 def _settings() -> Settings:
@@ -114,3 +124,78 @@ def test_run_forever_passes_mint_handler() -> None:
 
     assert make_handler.call_args.kwargs["team_id"] == "T0297NTAU"
     assert drain.call_args.kwargs["mint_handler"] is handler
+
+
+class _StopLoop(Exception):
+    """raised by the patched sleep to end the worker loop."""
+
+
+@contextmanager
+def _worker_patches(executor: MagicMock, *, sleep_effect: object = None) -> Iterator[MagicMock]:
+    """Patch every collaborator of run_forever and yield the heartbeat starter mock."""
+    with (
+        patch("red_team_prop_threader.worker.build_engine", return_value=MagicMock()),
+        patch("red_team_prop_threader.worker.session_scope") as session_scope,
+        patch("red_team_prop_threader.worker.SlackGateway.from_settings"),
+        patch("red_team_prop_threader.worker.BatchExecutor", return_value=executor),
+        patch("red_team_prop_threader.worker.Repositories.from_session"),
+        patch("red_team_prop_threader.worker.ChannelLeaseRepository"),
+        patch("red_team_prop_threader.worker.drain_thread_message_inbox"),
+        patch("red_team_prop_threader.worker.time.sleep", side_effect=sleep_effect),
+        patch("red_team_prop_threader.worker.start_heartbeat_thread") as starter,
+    ):
+        session_scope.return_value.__enter__.return_value = MagicMock()
+        session_scope.return_value.__exit__.return_value = None
+        yield starter
+
+
+class _SpyPollClock(PollClock):
+    """A real poll clock that counts every mark call."""
+
+    def __init__(self) -> None:
+        """Start with no recorded marks."""
+        super().__init__()
+        self.marks = 0
+
+    def mark(self, now: datetime | None = None) -> None:
+        """Count the call, then record it like the real clock."""
+        self.marks += 1
+        super().mark(now)
+
+
+def _idle_executor() -> MagicMock:
+    executor = MagicMock()
+    executor.run_once.return_value = None
+    return executor
+
+
+def test_run_forever_marks_the_poll_clock() -> None:
+    """A one-shot run marks once after setup and once after its single cycle."""
+    poll_clock = _SpyPollClock()
+    with _worker_patches(_idle_executor()):
+        run_forever(settings=_settings(), once=True, poll_clock=poll_clock)
+    assert poll_clock.marks == 2
+    assert poll_clock.last() is not None
+
+
+def test_run_forever_once_does_not_start_the_heartbeat() -> None:
+    """A one-shot run writes no heartbeat thread."""
+    with _worker_patches(_idle_executor()) as starter:
+        run_forever(settings=_settings(), once=True)
+    starter.assert_not_called()
+
+
+def test_run_forever_starts_the_worker_heartbeat_with_the_poll_clock() -> None:
+    """The long-running loop starts the worker heartbeat before polling."""
+    poll_clock = _SpyPollClock()
+    # two idle cycles sleep normally; the second sleep ends the loop
+    with _worker_patches(_idle_executor(), sleep_effect=[None, _StopLoop]) as starter, pytest.raises(_StopLoop):
+        run_forever(settings=_settings(), poll_clock=poll_clock)
+    starter.assert_called_once()
+    args, kwargs = starter.call_args
+    assert args[0].name == "threader-worker-status.json"
+    assert args[1] == 30
+    assert kwargs["name"] == "worker-heartbeat"
+    assert kwargs["last_poll"] == poll_clock.last
+    assert poll_clock.marks >= 3
+    assert poll_clock.last() is not None

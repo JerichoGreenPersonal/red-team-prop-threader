@@ -36,6 +36,7 @@ _ENV_KEYS = (
     "PRIMARY_ASSET_INDEX_CHANNEL_ID",
     "PRIMARY_ASSET_INDEX_CANVAS_ID",
     "REVIEWPREP_EXTERNAL_LINKS_ROOT",
+    "STATUS_HEARTBEAT_SECONDS",
 )
 
 
@@ -333,6 +334,20 @@ def test_settings_rejects_web_port_outside_bounds(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(ConfigurationError, match="WEB_PORT"):
         Settings.from_env()
+
+
+def test_status_heartbeat_seconds_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """STATUS_HEARTBEAT_SECONDS defaults to 30 seconds."""
+    _set_required(monkeypatch)
+    monkeypatch.delenv("STATUS_HEARTBEAT_SECONDS", raising=False)
+    assert Settings.from_env().status_heartbeat_seconds == 30
+
+
+def test_status_heartbeat_seconds_zero_disables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """STATUS_HEARTBEAT_SECONDS of 0 disables the share status file."""
+    _set_required(monkeypatch)
+    monkeypatch.setenv("STATUS_HEARTBEAT_SECONDS", "0")
+    assert Settings.from_env().status_heartbeat_seconds == 0
 
 
 def test_settings_accepts_web_port_bounds(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,6 +14,7 @@ from red_team_prop_threader.leases import ChannelLeaseRepository
 from red_team_prop_threader.repositories import Repositories
 from red_team_prop_threader.slack_gateway import SlackGateway
 from red_team_prop_threader.mint_group_jobs import make_mint_group_handler
+from red_team_prop_threader.status_heartbeat import PollClock, worker_heartbeat_path, start_heartbeat_thread
 from red_team_prop_threader.thread_message_jobs import drain_thread_message_inbox
 
 
@@ -34,7 +35,7 @@ class UtcClock:
         return datetime.now(timezone.utc)
 
 
-def run_forever(*, settings: Settings | None = None, once: bool = False) -> None:
+def run_forever(*, settings: Settings | None = None, once: bool = False, poll_clock: PollClock | None = None) -> None:
     """Poll for PENDING batches and drain inbox jobs (thread_message and mint_group).
 
     mint_group jobs create Slack groups and threads; thread_message jobs only
@@ -43,6 +44,7 @@ def run_forever(*, settings: Settings | None = None, once: bool = False) -> None
     Args:
         settings: optional settings override; loads from the environment when omitted.
         once: when True, claim at most one batch, drain inbox once, and return.
+        poll_clock: records each finished poll cycle; defaults to a private clock.
     """
     cfg = settings or Settings.from_env()
     engine = build_engine(cfg.database_url)
@@ -50,6 +52,12 @@ def run_forever(*, settings: Settings | None = None, once: bool = False) -> None
     clock = UtcClock()
     jobs_root = Path(cfg.reviewprep_external_links_root)
     mint_handler = make_mint_group_handler(slack=slack, engine=engine, jobs_root=jobs_root, team_id=cfg.slack_people_team_id)
+    polled = poll_clock if poll_clock is not None else PollClock()
+    polled.mark()
+    if not once:
+        start_heartbeat_thread(
+            worker_heartbeat_path(cfg.reviewprep_external_links_root), cfg.status_heartbeat_seconds, name="worker-heartbeat", last_poll=polled.last
+        )
 
     while True:
         worked = False
@@ -67,6 +75,7 @@ def run_forever(*, settings: Settings | None = None, once: bool = False) -> None
         except Exception:
             _LOG.exception("drain_thread_message_inbox failed")
 
+        polled.mark()
         if once:
             return
         if not worked:

@@ -29,6 +29,7 @@ from red_team_prop_threader.workflow import Workflow, DraftBook
 from red_team_prop_threader.slack_app import create_bolt_app, register_listeners
 from red_team_prop_threader.repositories import Repositories
 from red_team_prop_threader.slack_gateway import SlackGateway
+from red_team_prop_threader.status_heartbeat import heartbeat_path, start_heartbeat_thread
 
 
 if TYPE_CHECKING:
@@ -218,6 +219,15 @@ def start_socket_mode(
     return handler
 
 
+def _start_status_heartbeat(settings: Settings) -> None:
+    """Start the daemon thread that rewrites the share status file.
+
+    Args:
+        settings: process settings. a zero interval leaves the file untouched.
+    """
+    start_heartbeat_thread(heartbeat_path(settings.reviewprep_external_links_root), settings.status_heartbeat_seconds, name="status-heartbeat")
+
+
 def _configure_logging() -> None:
     """Send process logs to stderr so run-local capture includes Socket Mode activity."""
     root = logging.getLogger()
@@ -240,6 +250,7 @@ def main() -> None:
 
     threading.Thread(target=serve_health, name="waitress-health", daemon=True).start()
     _LOG.info("health probes listening on http://%s:%s", settings.web_host, settings.web_port)
+    _start_status_heartbeat(settings)
 
     handler = PropThreaderSocketModeHandler(bolt_app, settings.slack_app_token)
     _LOG.info("starting slack socket mode on main thread")

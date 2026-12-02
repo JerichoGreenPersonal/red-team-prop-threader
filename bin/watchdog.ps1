@@ -15,6 +15,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 . (Join-Path $PSScriptRoot "load-env.ps1")
+. (Join-Path $PSScriptRoot "threader-health.ps1")
 
 $localDir = Join-Path $repoRoot "local"
 $logDir = Join-Path $localDir "logs"
@@ -28,9 +29,7 @@ function Write-WatchdogLog([string]$Message) {
 }
 
 function Get-WatchdogConfig {
-    $webHost = if ($env:WEB_HOST) { $env:WEB_HOST.Trim() } else { "127.0.0.1" }
-    $webPort = if ($env:WEB_PORT) { $env:WEB_PORT.Trim() } else { "3000" }
-    $defaultHealth = "http://${webHost}:${webPort}/healthz"
+    $targets = Get-ThreaderTargets
     $failThreshold = 2
     if ($env:WATCHDOG_FAIL_THRESHOLD -match '^\d+$') {
         $failThreshold = [int]$env:WATCHDOG_FAIL_THRESHOLD
@@ -42,7 +41,8 @@ function Get-WatchdogConfig {
     return [pscustomobject]@{
         BotToken       = if ($env:SLACK_BOT_TOKEN) { $env:SLACK_BOT_TOKEN.Trim() } else { "" }
         ChannelId      = if ($env:WATCHDOG_CHANNEL_ID) { $env:WATCHDOG_CHANNEL_ID.Trim() } else { "C0B4GJSA1G8" }
-        HealthUrl      = if ($env:WATCHDOG_HEALTH_URL) { $env:WATCHDOG_HEALTH_URL.Trim() } else { $defaultHealth }
+        HealthUrl      = $targets.HealthUrl
+        WorkerPattern  = $targets.WorkerPattern
         FailThreshold  = $failThreshold
         HeartbeatHour  = $heartbeatHour
         Hostname       = $env:COMPUTERNAME
@@ -89,16 +89,6 @@ function Write-WatchdogState($State) {
     Set-Content -Path $statePath -Value $json -Encoding utf8
 }
 
-function Test-Healthz([string]$Url) {
-    try {
-        $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 5
-        return ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300)
-    }
-    catch {
-        return $false
-    }
-}
-
 function Send-SlackMessage([string]$Token, [string]$ChannelId, [string]$Text) {
     $body = @{
         channel = $ChannelId
@@ -130,7 +120,13 @@ if (-not $config.BotToken) {
 }
 
 $state = Read-WatchdogState
-$healthy = Test-Healthz $config.HealthUrl
+$web = Test-HealthzUrl $config.HealthUrl
+$worker = Test-WorkerProcess $config.WorkerPattern
+$healthy = ($web -and $worker)
+$reasons = @()
+if (-not $web) { $reasons += "/healthz failed" }
+if (-not $worker) { $reasons += "worker process missing" }
+$reason = $reasons -join " and "
 $now = Get-Date
 $today = $now.ToString("yyyy-MM-dd")
 
@@ -139,7 +135,7 @@ if ($healthy) {
     $state.status = "up"
 
     if ($state.alertedDown) {
-        $msg = "RED Team Prop Threader UP on $($config.Hostname) - /healthz OK again"
+        $msg = "RED Team Prop Threader UP on $($config.Hostname) - web and worker are running again"
         if (Send-SlackMessage -Token $config.BotToken -ChannelId $config.ChannelId -Text $msg) {
             Write-WatchdogLog "posted recovery alert"
             $state.alertedDown = $false
@@ -147,7 +143,7 @@ if ($healthy) {
     }
 
     if ($now.Hour -ge $config.HeartbeatHour -and $state.lastHeartbeatDate -ne $today) {
-        $msg = "RED Team Prop Threader heartbeat OK on $($config.Hostname)"
+        $msg = "RED Team Prop Threader heartbeat OK on $($config.Hostname) (web and worker up)"
         if (Send-SlackMessage -Token $config.BotToken -ChannelId $config.ChannelId -Text $msg) {
             Write-WatchdogLog "posted daily heartbeat"
             $state.lastHeartbeatDate = $today
@@ -157,10 +153,10 @@ if ($healthy) {
 else {
     $state.failCount = [int]$state.failCount + 1
     $state.status = "down"
-    Write-WatchdogLog "health check failed (failCount=$($state.failCount)) url=$($config.HealthUrl)"
+    Write-WatchdogLog "health check failed (failCount=$($state.failCount)) $reason url=$($config.HealthUrl)"
 
     if (-not $state.alertedDown -and $state.failCount -ge $config.FailThreshold) {
-        $msg = "RED Team Prop Threader DOWN on $($config.Hostname) - /healthz failed"
+        $msg = "RED Team Prop Threader DOWN on $($config.Hostname) - $reason"
         if (Send-SlackMessage -Token $config.BotToken -ChannelId $config.ChannelId -Text $msg) {
             Write-WatchdogLog "posted down alert"
             $state.alertedDown = $true
