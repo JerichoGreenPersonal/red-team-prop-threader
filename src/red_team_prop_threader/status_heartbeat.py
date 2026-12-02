@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import json
 import socket
+from typing import TYPE_CHECKING
 import logging
 from pathlib import Path
 from datetime import datetime, timezone
@@ -13,11 +14,24 @@ from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 
 
-__all__ = ("StatusHeartbeat", "app_version", "heartbeat_path", "run_heartbeat_loop", "start_heartbeat_thread", "write_status")
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+__all__ = (
+    "PollClock",
+    "StatusHeartbeat",
+    "app_version",
+    "heartbeat_path",
+    "run_heartbeat_loop",
+    "start_heartbeat_thread",
+    "worker_heartbeat_path",
+    "write_status",
+)
 
 _LOG = logging.getLogger(__name__)
 _PACKAGE_NAME = "red-team-prop-threader"
 _STATUS_FILENAME = "threader-status.json"
+_WORKER_STATUS_FILENAME = "threader-worker-status.json"
 
 
 def heartbeat_path(share_root: str) -> Path:
@@ -30,6 +44,18 @@ def heartbeat_path(share_root: str) -> Path:
         Path: ``threader-status.json`` inside that directory.
     """
     return Path(share_root) / _STATUS_FILENAME
+
+
+def worker_heartbeat_path(share_root: str) -> Path:
+    """Return the worker status file path for a reviewprep share root.
+
+    Args:
+        share_root: directory that already holds sg card link files.
+
+    Returns:
+        Path: ``threader-worker-status.json`` inside that directory.
+    """
+    return Path(share_root) / _WORKER_STATUS_FILENAME
 
 
 def _read_version_file(path: Path) -> str | None:
@@ -65,6 +91,39 @@ def app_version() -> str:
         return "unknown"
 
 
+class PollClock:
+    """thread-safe record of the last time the worker finished a poll cycle."""
+
+    def __init__(self) -> None:
+        """Start with no recorded poll."""
+        self._lock = threading.Lock()
+        self._last: datetime | None = None
+
+    def mark(self, now: datetime | None = None) -> None:
+        """Record a completed poll cycle.
+
+        Args:
+            now: timezone-aware instant. defaults to the current utc time.
+
+        Raises:
+            ValueError: if ``now`` is naive.
+        """
+        moment = now if now is not None else datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+        with self._lock:
+            self._last = moment
+
+    def last(self) -> datetime | None:
+        """Return the most recent mark.
+
+        Returns:
+            datetime | None: the last marked instant, or None before the first mark.
+        """
+        with self._lock:
+            return self._last
+
+
 @dataclass(frozen=True, slots=True)
 class StatusHeartbeat:
     """one rewrite of the share status file."""
@@ -74,6 +133,7 @@ class StatusHeartbeat:
     version: str
     pid: int
     checked_at: str
+    last_poll_at: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         """Return the json object written to the share.
@@ -81,11 +141,20 @@ class StatusHeartbeat:
         Returns:
             dict[str, object]: status fields in a stable order.
         """
-        return {"status": self.status, "host": self.host, "version": self.version, "pid": self.pid, "checked_at": self.checked_at}
+        record: dict[str, object] = {"status": self.status, "host": self.host, "version": self.version, "pid": self.pid, "checked_at": self.checked_at}
+        if self.last_poll_at is not None:
+            record["last_poll_at"] = self.last_poll_at
+        return record
 
 
 def write_status(
-    path: Path, *, now: datetime | None = None, host: str | None = None, version_text: str | None = None, pid: int | None = None
+    path: Path,
+    *,
+    now: datetime | None = None,
+    host: str | None = None,
+    version_text: str | None = None,
+    pid: int | None = None,
+    last_poll_at: datetime | None = None,
 ) -> StatusHeartbeat:
     """Atomically replace the status file.
 
@@ -97,29 +166,36 @@ def write_status(
         host: machine name. defaults to this computer's hostname.
         version_text: reported version. defaults to the installed package version.
         pid: process id. defaults to this process.
+        last_poll_at: timezone-aware instant of the last finished poll. omitted from the file when None.
 
     Returns:
         StatusHeartbeat: the record that was written.
 
     Raises:
-        ValueError: if ``now`` is naive.
+        ValueError: if ``now`` or ``last_poll_at`` is naive.
         OSError: if the parent directory is missing or the replace fails.
     """
     moment = now if now is not None else datetime.now(timezone.utc)
     if moment.tzinfo is None:
         raise ValueError("now must be timezone-aware")
+    poll_text = None
+    if last_poll_at is not None:
+        if last_poll_at.tzinfo is None:
+            raise ValueError("last_poll_at must be timezone-aware")
+        poll_text = last_poll_at.astimezone(timezone.utc).isoformat(timespec="seconds")
     record = StatusHeartbeat(
         status="ok",
         host=host if host is not None else socket.gethostname(),
         version=version_text if version_text is not None else app_version(),
         pid=os.getpid() if pid is None else pid,
         checked_at=moment.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        last_poll_at=poll_text,
     )
     if not path.parent.is_dir():
         raise FileNotFoundError(f"status directory does not exist: {path.parent}")
 
     # replace the previous file so a reader never sees a partial write
-    temporary = path.with_name(f".threader-status.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(record.as_dict(), indent=2) + "\n", encoding="utf-8")
     try:
         temporary.replace(path)
@@ -129,7 +205,7 @@ def write_status(
     return record
 
 
-def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event | None = None) -> None:
+def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event | None = None, last_poll: Callable[[], datetime | None] | None = None) -> None:
     """Rewrite the status file until stopped.
 
     The first rewrite happens immediately. A failed write is logged and retried
@@ -139,6 +215,7 @@ def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event 
         path: destination json file.
         interval_seconds: seconds between rewrites. ``0`` returns without writing.
         stop: event that ends the loop. defaults to an event that is never set.
+        last_poll: callback returning the last finished poll instant for each write. omitted when None.
 
     Raises:
         ValueError: if ``interval_seconds`` is negative.
@@ -150,20 +227,21 @@ def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event 
     gate = stop if stop is not None else threading.Event()
     while not gate.is_set():
         try:
-            write_status(path)
+            write_status(path, last_poll_at=last_poll() if last_poll is not None else None)
         except OSError as exc:
             _LOG.warning("status heartbeat write failed: %s", exc)
         if gate.wait(interval_seconds):
             return
 
 
-def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str) -> threading.Thread | None:
+def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str, last_poll: Callable[[], datetime | None] | None = None) -> threading.Thread | None:
     """Start the daemon thread that rewrites a status file.
 
     Args:
         path: destination json file.
         interval_seconds: seconds between rewrites. zero or less starts nothing.
         name: thread name, which also labels the log lines.
+        last_poll: callback returning the last finished poll instant for each write. omitted when None.
 
     Returns:
         threading.Thread | None: the started thread, or None when disabled.
@@ -173,7 +251,7 @@ def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str) -> t
         return None
 
     def loop() -> None:
-        run_heartbeat_loop(path, interval_seconds)
+        run_heartbeat_loop(path, interval_seconds, last_poll=last_poll)
 
     thread = threading.Thread(target=loop, name=name, daemon=True)
     thread.start()
