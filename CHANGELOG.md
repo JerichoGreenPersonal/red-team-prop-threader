@@ -6,6 +6,18 @@ Use the `/bumpversion` skill to update this file and the version.toml file and m
 /bumpversion <major|minor|patch> include all updates in the branch.
 ```
 
+## [1.3.0] - 2026-12-02
+
+the threader now writes status heartbeats to the r: share, starts at logon when it is down, and the watchdog alerts when the worker is missing.
+
+### added
+- status: the web and worker write threader-status.json and threader-worker-status.json to SG_Card_Links every 30 seconds (STATUS_HEARTBEAT_SECONDS, 0 disables). the worker file includes last_poll_at.
+- ops: bin/ensure-threader.ps1 starts the web and worker at logon when either is down. bin/register-threader-tasks.ps1 registers the logon and watchdog tasks.
+- ops: bin/threader-health.ps1 shares health checks between the watchdog and the logon start.
+
+### changed
+- watchdog: alerts when the worker process is missing as well as when /healthz fails. WATCHDOG_WORKER_PATTERN overrides the match.
+
 ## [1.2.5] - 2026-10-30
 
 canvas indexing no longer writes the latest marker, and mint jobs index into an os requests canvas.
