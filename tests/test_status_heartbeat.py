@@ -138,6 +138,8 @@ def test_write_status_rejects_a_naive_last_poll(tmp_path: Path) -> None:
     """A naive last_poll_at is rejected before any file is written."""
     with pytest.raises(ValueError, match="timezone-aware"):
         write_status(tmp_path / "x.json", last_poll_at=datetime(2026, 12, 2, 17, 0))
+    assert not (tmp_path / "x.json").exists()
+    assert list(tmp_path.glob(".x.*.tmp")) == []
 
 
 def test_poll_clock_starts_empty_and_remembers_the_latest_mark() -> None:
