@@ -110,6 +110,9 @@ The script uses the path of the checkout it lives in, so it works for a clone un
 - **Watchdog** runs `bin\watchdog.ps1` every 5 minutes. It does not need anyone logged in, so a Slack alert can still fire after a reboot. It needs the account password, which is why you pass a credential. It now alerts when the worker process is missing, not only when `/healthz` fails.
 
 The watchdog finds the worker by matching process names and command lines against `prop-threader-worker`. Set `WATCHDOG_WORKER_PATTERN` in `.env` to use a different match.
+
+If you already created the manual tasks described below (`RED Team Prop Threader` and `RED Team Prop Threader Watchdog`), delete them before you run the registration script. Otherwise two copies of each run, and the alerts can post twice.
+
 ## Auto-start on boot (recommended)
 
 Use Task Scheduler so the stack comes back after reboot without an interactive RDP session.
@@ -146,10 +149,11 @@ Defaults (override in `.env`):
 | `WATCHDOG_HEALTH_URL` | `http://127.0.0.1:3000/healthz` |
 | `WATCHDOG_FAIL_THRESHOLD` | `2` (~10 min at 5-minute schedule) |
 | `WATCHDOG_HEARTBEAT_HOUR` | `9` (local machine clock; set the host to Pacific / `America/Los_Angeles`) |
+| `WATCHDOG_WORKER_PATTERN` | `prop-threader-worker` (matched against process names and command lines) |
 
 Behavior:
 
-- Polls `/healthz` every run
+- Polls `/healthz` and checks for the worker process every run
 - Posts one DOWN message after consecutive failures reach the threshold
 - Posts one UP message when health returns after a down alert
 - Posts one daily heartbeat when healthy, local hour >= heartbeat hour, and no heartbeat yet today
