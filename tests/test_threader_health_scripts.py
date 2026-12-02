@@ -98,3 +98,28 @@ def test_targets_follow_the_environment() -> None:
     assert _call("(Get-ThreaderTargets).WorkerPattern", env=env) == "my-worker"
     env["WATCHDOG_HEALTH_URL"] = "http://example.invalid/up"
     assert _call("(Get-ThreaderTargets).HealthUrl", env=env) == "http://example.invalid/up"
+
+
+def _ensure(*args: str) -> subprocess.CompletedProcess[str]:
+    return _powershell("-File", str(_BIN / "ensure-threader.ps1"), "-CheckOnly", *args)
+
+
+def test_ensure_does_nothing_when_both_checks_pass(health_url: str) -> None:
+    """Both checks passing means nothing is started."""
+    done = _ensure("-HealthUrl", health_url, "-WorkerPattern", "python")
+    assert done.returncode == 0, done.stderr
+    assert "threader up; nothing to do" in done.stdout
+
+
+def test_ensure_would_start_when_the_web_is_down() -> None:
+    """A dead web endpoint triggers a start."""
+    done = _ensure("-HealthUrl", _CLOSED_PORT_URL, "-WorkerPattern", "python")
+    assert done.returncode == 0, done.stderr
+    assert "threader down (web=False worker=True); would start" in done.stdout
+
+
+def test_ensure_would_start_when_only_the_worker_is_missing(health_url: str) -> None:
+    """A missing worker triggers a start even when the web is up."""
+    done = _ensure("-HealthUrl", health_url, "-WorkerPattern", "no-such-worker-xyz")
+    assert done.returncode == 0, done.stderr
+    assert "threader down (web=True worker=False); would start" in done.stdout
