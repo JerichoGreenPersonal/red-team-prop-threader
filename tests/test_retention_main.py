@@ -35,6 +35,7 @@ def test_web_main_serves_waitress() -> None:
     settings.web_host = "127.0.0.1"
     settings.web_port = 3000
     settings.slack_app_token = "xapp-test"
+    settings.status_heartbeat_seconds = 0
     app = MagicMock()
     bolt_app = MagicMock()
     app.config = {"PROP_THREADER_BOLT_APP": bolt_app}

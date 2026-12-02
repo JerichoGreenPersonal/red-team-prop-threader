@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 
 
-__all__ = ("StatusHeartbeat", "app_version", "heartbeat_path", "run_heartbeat_loop", "write_status")
+__all__ = ("StatusHeartbeat", "app_version", "heartbeat_path", "run_heartbeat_loop", "start_heartbeat_thread", "write_status")
 
 _LOG = logging.getLogger(__name__)
 _PACKAGE_NAME = "red-team-prop-threader"
@@ -155,3 +155,27 @@ def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event 
             _LOG.warning("status heartbeat write failed: %s", exc)
         if gate.wait(interval_seconds):
             return
+
+
+def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str) -> threading.Thread | None:
+    """Start the daemon thread that rewrites a status file.
+
+    Args:
+        path: destination json file.
+        interval_seconds: seconds between rewrites. zero or less starts nothing.
+        name: thread name, which also labels the log lines.
+
+    Returns:
+        threading.Thread | None: the started thread, or None when disabled.
+    """
+    if interval_seconds <= 0:
+        _LOG.info("%s disabled", name)
+        return None
+
+    def loop() -> None:
+        run_heartbeat_loop(path, interval_seconds)
+
+    thread = threading.Thread(target=loop, name=name, daemon=True)
+    thread.start()
+    _LOG.info("%s writing %s every %s seconds", name, path, interval_seconds)
+    return thread

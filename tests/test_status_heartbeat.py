@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from red_team_prop_threader import status_heartbeat
-from red_team_prop_threader.status_heartbeat import app_version, write_status, run_heartbeat_loop
+from red_team_prop_threader.status_heartbeat import app_version, write_status, run_heartbeat_loop, start_heartbeat_thread
 
 
 def test_write_status_replaces_the_file(tmp_path: Path) -> None:
@@ -90,3 +90,20 @@ def test_loop_interval_zero_does_not_write(tmp_path: Path) -> None:
     path = tmp_path / "threader-status.json"
     run_heartbeat_loop(path, 0)
     assert not path.exists()
+
+
+def test_start_heartbeat_thread_is_skipped_when_disabled(tmp_path: Path) -> None:
+    """An interval of zero starts no thread."""
+    with patch("red_team_prop_threader.status_heartbeat.threading.Thread") as thread_cls:
+        assert start_heartbeat_thread(tmp_path / "x.json", 0, name="status-heartbeat") is None
+    thread_cls.assert_not_called()
+
+
+def test_start_heartbeat_thread_starts_a_named_daemon(tmp_path: Path) -> None:
+    """A positive interval starts one named daemon thread."""
+    with patch("red_team_prop_threader.status_heartbeat.threading.Thread") as thread_cls:
+        started = start_heartbeat_thread(tmp_path / "x.json", 30, name="status-heartbeat")
+    assert started is thread_cls.return_value
+    assert thread_cls.call_args.kwargs["name"] == "status-heartbeat"
+    assert thread_cls.call_args.kwargs["daemon"] is True
+    thread_cls.return_value.start.assert_called_once_with()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -139,8 +140,28 @@ def test_main_starts_socket_mode_then_serves(settings: Settings) -> None:
         handler_cls.return_value = handler
         main()
 
-    thread_cls.assert_called_once()
-    assert thread_cls.call_args.kwargs["daemon"] is True
-    thread_cls.return_value.start.assert_called_once_with()
+    assert thread_cls.call_count == 2
+    assert [call.kwargs["name"] for call in thread_cls.call_args_list] == ["waitress-health", "status-heartbeat"]
+    assert all(call.kwargs["daemon"] is True for call in thread_cls.call_args_list)
+    assert thread_cls.return_value.start.call_count == 2
     handler_cls.assert_called_once_with(app.config["PROP_THREADER_BOLT_APP"], settings.slack_app_token)
     handler.start.assert_called_once_with()
+
+
+def test_main_skips_heartbeat_when_disabled(settings: Settings) -> None:
+    """A zero heartbeat interval does not start the status thread."""
+    disabled = replace(settings, status_heartbeat_seconds=0)
+    with (
+        patch("red_team_prop_threader.web.Settings.from_env", return_value=disabled),
+        patch("red_team_prop_threader.web.create_app") as create_app_mock,
+        patch("red_team_prop_threader.web.PropThreaderSocketModeHandler") as handler_cls,
+        patch("red_team_prop_threader.web.threading.Thread") as thread_cls,
+    ):
+        app = MagicMock()
+        app.config = {"PROP_THREADER_BOLT_APP": MagicMock()}
+        create_app_mock.return_value = app
+        handler_cls.return_value = MagicMock()
+        main()
+
+    thread_cls.assert_called_once()
+    assert thread_cls.call_args.kwargs["name"] == "waitress-health"
