@@ -29,6 +29,23 @@ def test_write_status_replaces_the_file(tmp_path: Path) -> None:
     assert list(tmp_path.glob(".threader-status.*.tmp")) == []
 
 
+def test_write_status_falls_back_to_a_direct_write_when_rename_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A share that refuses rename still gets a whole, readable status file and no temp file."""
+    path = tmp_path / "threader-status.json"
+    real_replace = Path.replace
+
+    def refuse_rename(self: Path, target: Path) -> Path:
+        if self.name.endswith(".tmp"):
+            raise PermissionError("rename refused")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", refuse_rename)
+    write_status(path, now=datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc), host="EAV1089717", version_text="1.3.0", pid=7)
+
+    assert json.loads(path.read_text(encoding="utf-8"))["checked_at"] == "2026-12-03T09:00:00+00:00"
+    assert list(tmp_path.glob(".threader-status.*.tmp")) == []
+
+
 def test_write_status_does_not_create_a_missing_share(tmp_path: Path) -> None:
     """A missing share directory is left missing."""
     path = tmp_path / "not-there" / "threader-status.json"

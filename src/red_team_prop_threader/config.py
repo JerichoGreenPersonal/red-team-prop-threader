@@ -44,7 +44,7 @@ class Settings:
     primary_asset_index_canvas_id: str | None
     reviewprep_external_links_root: str = _DEFAULT_REVIEWPREP_EXTERNAL_LINKS_ROOT
     slack_people_team_id: str = _DEFAULT_SLACK_PEOPLE_TEAM_ID
-    status_heartbeat_seconds: int = 30
+    status_heartbeat_seconds: int = 0
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -85,7 +85,7 @@ class Settings:
             os.environ.get("REVIEWPREP_EXTERNAL_LINKS_ROOT", _DEFAULT_REVIEWPREP_EXTERNAL_LINKS_ROOT).strip() or _DEFAULT_REVIEWPREP_EXTERNAL_LINKS_ROOT
         )
         slack_people_team_id = os.environ.get("SLACK_PEOPLE_TEAM_ID", "").strip() or _DEFAULT_SLACK_PEOPLE_TEAM_ID
-        status_heartbeat_seconds = _parse_bounded_int("STATUS_HEARTBEAT_SECONDS", os.environ.get("STATUS_HEARTBEAT_SECONDS", "30"), min_val=0)
+        status_heartbeat_seconds = _parse_bounded_int("STATUS_HEARTBEAT_SECONDS", os.environ.get("STATUS_HEARTBEAT_SECONDS", "0"), min_val=0)
 
         return cls(
             slack_bot_token=slack_bot_token,

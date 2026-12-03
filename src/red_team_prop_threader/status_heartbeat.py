@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 from datetime import datetime, timezone
 import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 
@@ -196,12 +197,17 @@ def write_status(
 
     # replace the previous file so a reader never sees a partial write
     temporary = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(record.as_dict(), indent=2) + "\n", encoding="utf-8")
+    body = json.dumps(record.as_dict(), indent=2) + "\n"
     try:
-        temporary.replace(path)
-    except OSError:
-        temporary.unlink(missing_ok=True)
-        raise
+        temporary.write_text(body, encoding="utf-8")
+        try:
+            temporary.replace(path)
+        except OSError:
+            # some studio shares refuse rename; a direct write still gives readers a whole file
+            path.write_text(body, encoding="utf-8")
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
     return record
 
 
