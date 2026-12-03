@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 def _settings() -> Settings:
     return Settings(
+        status_heartbeat_seconds=30,
         slack_bot_token="xoxb-test",
         slack_signing_secret="secret",
         slack_app_token="xapp-test",

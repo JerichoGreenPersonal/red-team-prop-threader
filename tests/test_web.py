@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 def settings() -> Settings:
     """non-secret settings suitable for local web tests."""
     return Settings(
+        status_heartbeat_seconds=30,
         slack_bot_token="xoxb-test-token",
         slack_signing_secret="signing-secret",
         slack_app_token="xapp-test-token",

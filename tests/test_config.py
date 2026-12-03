@@ -337,9 +337,16 @@ def test_settings_rejects_web_port_outside_bounds(monkeypatch: pytest.MonkeyPatc
 
 
 def test_status_heartbeat_seconds_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """STATUS_HEARTBEAT_SECONDS defaults to 30 seconds."""
+    """STATUS_HEARTBEAT_SECONDS defaults to 0 so only EAV writes the share status file."""
     _set_required(monkeypatch)
     monkeypatch.delenv("STATUS_HEARTBEAT_SECONDS", raising=False)
+    assert Settings.from_env().status_heartbeat_seconds == 0
+
+
+def test_status_heartbeat_seconds_can_be_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """STATUS_HEARTBEAT_SECONDS of 30 turns the share status file on (EAV setting)."""
+    _set_required(monkeypatch)
+    monkeypatch.setenv("STATUS_HEARTBEAT_SECONDS", "30")
     assert Settings.from_env().status_heartbeat_seconds == 30
 
 
