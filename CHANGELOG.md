@@ -6,6 +6,16 @@ Use the `/bumpversion` skill to update this file and the version.toml file and m
 /bumpversion <major|minor|patch> include all updates in the branch.
 ```
 
+## [1.3.1] - 2026-12-04
+
+the status heartbeat is now off unless a machine opts in, so dev and laptop runs cannot overwrite the production status files. heartbeat writes also survive a share that refuses the temp-file rename.
+
+### changed
+- status: STATUS_HEARTBEAT_SECONDS now defaults to 0 (off). the eav host must set STATUS_HEARTBEAT_SECONDS=30 in .env to keep writing threader-status.json and threader-worker-status.json.
+
+### fixed
+- status: when the share refuses the rename of the temp file, the heartbeat writes the status file directly and removes the temp file, instead of failing the write.
+
 ## [1.3.0] - 2026-12-02
 
 the threader now writes status heartbeats to the r: share, starts at logon when it is down, and the watchdog alerts when the worker is missing.
