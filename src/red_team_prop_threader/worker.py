@@ -14,7 +14,7 @@ from red_team_prop_threader.leases import ChannelLeaseRepository
 from red_team_prop_threader.repositories import Repositories
 from red_team_prop_threader.slack_gateway import SlackGateway
 from red_team_prop_threader.mint_group_jobs import make_mint_group_handler
-from red_team_prop_threader.status_heartbeat import PollClock, worker_heartbeat_path, start_heartbeat_thread
+from red_team_prop_threader.status_heartbeat import worker_heartbeat_path, start_heartbeat_thread
 from red_team_prop_threader.thread_message_jobs import drain_thread_message_inbox
 
 
@@ -35,7 +35,7 @@ class UtcClock:
         return datetime.now(timezone.utc)
 
 
-def run_forever(*, settings: Settings | None = None, once: bool = False, poll_clock: PollClock | None = None) -> None:
+def run_forever(*, settings: Settings | None = None, once: bool = False) -> None:
     """Poll for PENDING batches and drain inbox jobs (thread_message and mint_group).
 
     mint_group jobs create Slack groups and threads; thread_message jobs only
@@ -44,7 +44,6 @@ def run_forever(*, settings: Settings | None = None, once: bool = False, poll_cl
     Args:
         settings: optional settings override; loads from the environment when omitted.
         once: when True, claim at most one batch, drain inbox once, and return.
-        poll_clock: records each finished poll cycle; defaults to a private clock.
     """
     cfg = settings or Settings.from_env()
     engine = build_engine(cfg.database_url)
@@ -52,11 +51,15 @@ def run_forever(*, settings: Settings | None = None, once: bool = False, poll_cl
     clock = UtcClock()
     jobs_root = Path(cfg.reviewprep_external_links_root)
     mint_handler = make_mint_group_handler(slack=slack, engine=engine, jobs_root=jobs_root, team_id=cfg.slack_people_team_id)
-    polled = poll_clock if poll_clock is not None else PollClock()
-    polled.mark()
+    # the heartbeat thread only reads this slot; one assignment per cycle needs no lock
+    last_cycle = [clock.now()]
     if not once:
         start_heartbeat_thread(
-            worker_heartbeat_path(cfg.reviewprep_external_links_root), cfg.status_heartbeat_seconds, name="worker-heartbeat", last_poll=polled.last
+            worker_heartbeat_path(cfg.reviewprep_external_links_root),
+            cfg.status_heartbeat_seconds,
+            name="worker-heartbeat",
+            last_poll=lambda: last_cycle[0],
+            stall_after_seconds=cfg.worker_stall_seconds,
         )
 
     while True:
@@ -75,7 +78,7 @@ def run_forever(*, settings: Settings | None = None, once: bool = False, poll_cl
         except Exception:
             _LOG.exception("drain_thread_message_inbox failed")
 
-        polled.mark()
+        last_cycle[0] = clock.now()
         if once:
             return
         if not worked:

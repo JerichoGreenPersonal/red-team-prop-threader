@@ -18,21 +18,13 @@ from importlib.metadata import PackageNotFoundError, version
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-__all__ = (
-    "PollClock",
-    "StatusHeartbeat",
-    "app_version",
-    "heartbeat_path",
-    "run_heartbeat_loop",
-    "start_heartbeat_thread",
-    "worker_heartbeat_path",
-    "write_status",
-)
+__all__ = ("StatusHeartbeat", "app_version", "heartbeat_path", "run_heartbeat_loop", "start_heartbeat_thread", "worker_heartbeat_path", "write_status")
 
 _LOG = logging.getLogger(__name__)
 _PACKAGE_NAME = "red-team-prop-threader"
 _STATUS_FILENAME = "threader-status.json"
 _WORKER_STATUS_FILENAME = "threader-worker-status.json"
+_MISSED_WRITES_BEFORE_STALE = 3
 
 
 def heartbeat_path(share_root: str) -> Path:
@@ -92,59 +84,36 @@ def app_version() -> str:
         return "unknown"
 
 
-class PollClock:
-    """thread-safe record of the last time the worker finished a poll cycle."""
-
-    def __init__(self) -> None:
-        """Start with no recorded poll."""
-        self._lock = threading.Lock()
-        self._last: datetime | None = None
-
-    def mark(self, now: datetime | None = None) -> None:
-        """Record a completed poll cycle.
-
-        Args:
-            now: timezone-aware instant. defaults to the current utc time.
-
-        Raises:
-            ValueError: if ``now`` is naive.
-        """
-        moment = now if now is not None else datetime.now(timezone.utc)
-        if moment.tzinfo is None:
-            raise ValueError("now must be timezone-aware")
-        with self._lock:
-            self._last = moment
-
-    def last(self) -> datetime | None:
-        """Return the most recent mark.
-
-        Returns:
-            datetime | None: the last marked instant, or None before the first mark.
-        """
-        with self._lock:
-            return self._last
-
-
 @dataclass(frozen=True, slots=True)
 class StatusHeartbeat:
     """one rewrite of the share status file."""
 
     status: str
+    reason: str
     host: str
     version: str
     pid: int
     checked_at: str
+    stale_after_seconds: int | None = None
     last_poll_at: str | None = None
+    stall_after_seconds: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         """Return the json object written to the share.
 
         Returns:
-            dict[str, object]: status fields in a stable order.
+            dict[str, object]: status fields in a stable order. optional fields are omitted when None.
         """
-        record: dict[str, object] = {"status": self.status, "host": self.host, "version": self.version, "pid": self.pid, "checked_at": self.checked_at}
-        if self.last_poll_at is not None:
-            record["last_poll_at"] = self.last_poll_at
+        record: dict[str, object] = {
+            "status": self.status,
+            "reason": self.reason,
+            "host": self.host,
+            "version": self.version,
+            "pid": self.pid,
+            "checked_at": self.checked_at,
+        }
+        optional = {"stale_after_seconds": self.stale_after_seconds, "last_poll_at": self.last_poll_at, "stall_after_seconds": self.stall_after_seconds}
+        record.update({key: value for key, value in optional.items() if value is not None})
         return record
 
 
@@ -156,6 +125,8 @@ def write_status(
     version_text: str | None = None,
     pid: int | None = None,
     last_poll_at: datetime | None = None,
+    stale_after_seconds: int | None = None,
+    stall_after_seconds: int | None = None,
 ) -> StatusHeartbeat:
     """Atomically replace the status file.
 
@@ -168,6 +139,8 @@ def write_status(
         version_text: reported version. defaults to the installed package version.
         pid: process id. defaults to this process.
         last_poll_at: timezone-aware instant of the last finished poll. omitted from the file when None.
+        stale_after_seconds: file age after which readers treat this writer as gone. omitted when None.
+        stall_after_seconds: gap between ``checked_at`` and ``last_poll_at`` after which readers treat the worker as stuck. omitted when None.
 
     Returns:
         StatusHeartbeat: the record that was written.
@@ -186,11 +159,14 @@ def write_status(
         poll_text = last_poll_at.astimezone(timezone.utc).isoformat(timespec="seconds")
     record = StatusHeartbeat(
         status="ok",
+        reason="",
         host=host if host is not None else socket.gethostname(),
         version=version_text if version_text is not None else app_version(),
         pid=os.getpid() if pid is None else pid,
         checked_at=moment.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        stale_after_seconds=stale_after_seconds,
         last_poll_at=poll_text,
+        stall_after_seconds=stall_after_seconds,
     )
     if not path.parent.is_dir():
         raise FileNotFoundError(f"status directory does not exist: {path.parent}")
@@ -211,17 +187,25 @@ def write_status(
     return record
 
 
-def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event | None = None, last_poll: Callable[[], datetime | None] | None = None) -> None:
+def run_heartbeat_loop(
+    path: Path,
+    interval_seconds: int,
+    stop: threading.Event | None = None,
+    last_poll: Callable[[], datetime | None] | None = None,
+    stall_after_seconds: int | None = None,
+) -> None:
     """Rewrite the status file until stopped.
 
     The first rewrite happens immediately. A failed write is logged and retried
-    on the next interval. The share directory is not created.
+    on the next interval. The share directory is not created. Each file states a
+    stale limit of three intervals.
 
     Args:
         path: destination json file.
         interval_seconds: seconds between rewrites. ``0`` returns without writing.
         stop: event that ends the loop. defaults to an event that is never set.
         last_poll: callback returning the last finished poll instant for each write. omitted when None.
+        stall_after_seconds: stuck limit written with each rewrite. omitted when None.
 
     Raises:
         ValueError: if ``interval_seconds`` is negative.
@@ -233,14 +217,21 @@ def run_heartbeat_loop(path: Path, interval_seconds: int, stop: threading.Event 
     gate = stop if stop is not None else threading.Event()
     while not gate.is_set():
         try:
-            write_status(path, last_poll_at=last_poll() if last_poll is not None else None)
+            write_status(
+                path,
+                last_poll_at=last_poll() if last_poll is not None else None,
+                stale_after_seconds=interval_seconds * _MISSED_WRITES_BEFORE_STALE,
+                stall_after_seconds=stall_after_seconds,
+            )
         except OSError as exc:
             _LOG.warning("status heartbeat write failed: %s", exc)
         if gate.wait(interval_seconds):
             return
 
 
-def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str, last_poll: Callable[[], datetime | None] | None = None) -> threading.Thread | None:
+def start_heartbeat_thread(
+    path: Path, interval_seconds: int, *, name: str, last_poll: Callable[[], datetime | None] | None = None, stall_after_seconds: int | None = None
+) -> threading.Thread | None:
     """Start the daemon thread that rewrites a status file.
 
     Args:
@@ -248,6 +239,7 @@ def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str, last
         interval_seconds: seconds between rewrites. zero or less starts nothing.
         name: thread name, which also labels the log lines.
         last_poll: callback returning the last finished poll instant for each write. omitted when None.
+        stall_after_seconds: stuck limit written with each rewrite. omitted when None.
 
     Returns:
         threading.Thread | None: the started thread, or None when disabled.
@@ -257,7 +249,7 @@ def start_heartbeat_thread(path: Path, interval_seconds: int, *, name: str, last
         return None
 
     def loop() -> None:
-        run_heartbeat_loop(path, interval_seconds, last_poll=last_poll)
+        run_heartbeat_loop(path, interval_seconds, last_poll=last_poll, stall_after_seconds=stall_after_seconds)
 
     thread = threading.Thread(target=loop, name=name, daemon=True)
     thread.start()
