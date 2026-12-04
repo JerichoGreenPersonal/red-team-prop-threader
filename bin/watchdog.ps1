@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Poll localhost /healthz and post Slack down/recovery/daily heartbeat messages.
+    Poll localhost /healthz, the worker process, and the worker status file; post Slack down/stuck/recovery/daily heartbeat messages.
 
 .DESCRIPTION
     Intended to run every 5 minutes via Task Scheduler on the always-on host.
@@ -43,6 +43,7 @@ function Get-WatchdogConfig {
         ChannelId      = if ($env:WATCHDOG_CHANNEL_ID) { $env:WATCHDOG_CHANNEL_ID.Trim() } else { "C0B4GJSA1G8" }
         HealthUrl      = $targets.HealthUrl
         WorkerPattern  = $targets.WorkerPattern
+        WorkerStatus   = $targets.WorkerStatusPath
         FailThreshold  = $failThreshold
         HeartbeatHour  = $heartbeatHour
         Hostname       = $env:COMPUTERNAME
@@ -122,10 +123,12 @@ if (-not $config.BotToken) {
 $state = Read-WatchdogState
 $web = Test-HealthzUrl $config.HealthUrl
 $worker = Test-WorkerProcess $config.WorkerPattern
-$healthy = ($web -and $worker)
+$workerFile = Get-WorkerStatusVerdict $config.WorkerStatus
+$healthy = ($web -and $worker -and $workerFile.Ok)
 $reasons = @()
 if (-not $web) { $reasons += "/healthz failed" }
 if (-not $worker) { $reasons += "worker process missing" }
+if (-not $workerFile.Ok) { $reasons += $workerFile.Reason }
 $reason = $reasons -join " and "
 $now = Get-Date
 $today = $now.ToString("yyyy-MM-dd")
@@ -156,7 +159,7 @@ else {
     Write-WatchdogLog "health check failed (failCount=$($state.failCount)) $reason url=$($config.HealthUrl)"
 
     if (-not $state.alertedDown -and $state.failCount -ge $config.FailThreshold) {
-        $msg = "RED Team Prop Threader DOWN on $($config.Hostname) - $reason"
+        $msg = Get-AlertText -HostName $config.Hostname -Reasons $reasons -Stuck $workerFile.Stuck
         if (Send-SlackMessage -Token $config.BotToken -ChannelId $config.ChannelId -Text $msg) {
             Write-WatchdogLog "posted down alert"
             $state.alertedDown = $true

@@ -45,6 +45,7 @@ class Settings:
     reviewprep_external_links_root: str = _DEFAULT_REVIEWPREP_EXTERNAL_LINKS_ROOT
     slack_people_team_id: str = _DEFAULT_SLACK_PEOPLE_TEAM_ID
     status_heartbeat_seconds: int = 0
+    worker_stall_seconds: int = 600
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -86,6 +87,7 @@ class Settings:
         )
         slack_people_team_id = os.environ.get("SLACK_PEOPLE_TEAM_ID", "").strip() or _DEFAULT_SLACK_PEOPLE_TEAM_ID
         status_heartbeat_seconds = _parse_bounded_int("STATUS_HEARTBEAT_SECONDS", os.environ.get("STATUS_HEARTBEAT_SECONDS", "0"), min_val=0)
+        worker_stall_seconds = _parse_positive_int("WORKER_STALL_SECONDS", os.environ.get("WORKER_STALL_SECONDS", "600"))
 
         return cls(
             slack_bot_token=slack_bot_token,
@@ -109,6 +111,7 @@ class Settings:
             reviewprep_external_links_root=reviewprep_external_links_root,
             slack_people_team_id=slack_people_team_id,
             status_heartbeat_seconds=status_heartbeat_seconds,
+            worker_stall_seconds=worker_stall_seconds,
         )
 
 

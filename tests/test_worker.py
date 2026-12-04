@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -12,11 +13,9 @@ from red_team_prop_threader.jobs import ExecutionResult
 from red_team_prop_threader.config import Settings
 from red_team_prop_threader.worker import UtcClock, main, run_forever
 from red_team_prop_threader.repositories import BatchStatus
-from red_team_prop_threader.status_heartbeat import PollClock
 
 
 if TYPE_CHECKING:
-    from datetime import datetime
     from collections.abc import Iterator
 
 
@@ -150,33 +149,10 @@ def _worker_patches(executor: MagicMock, *, sleep_effect: object = None) -> Iter
         yield starter
 
 
-class _SpyPollClock(PollClock):
-    """A real poll clock that counts every mark call."""
-
-    def __init__(self) -> None:
-        """Start with no recorded marks."""
-        super().__init__()
-        self.marks = 0
-
-    def mark(self, now: datetime | None = None) -> None:
-        """Count the call, then record it like the real clock."""
-        self.marks += 1
-        super().mark(now)
-
-
 def _idle_executor() -> MagicMock:
     executor = MagicMock()
     executor.run_once.return_value = None
     return executor
-
-
-def test_run_forever_marks_the_poll_clock() -> None:
-    """A one-shot run marks once after setup and once after its single cycle."""
-    poll_clock = _SpyPollClock()
-    with _worker_patches(_idle_executor()):
-        run_forever(settings=_settings(), once=True, poll_clock=poll_clock)
-    assert poll_clock.marks == 2
-    assert poll_clock.last() is not None
 
 
 def test_run_forever_once_does_not_start_the_heartbeat() -> None:
@@ -186,17 +162,38 @@ def test_run_forever_once_does_not_start_the_heartbeat() -> None:
     starter.assert_not_called()
 
 
-def test_run_forever_starts_the_worker_heartbeat_with_the_poll_clock() -> None:
-    """The long-running loop starts the worker heartbeat before polling."""
-    poll_clock = _SpyPollClock()
+def test_run_forever_starts_the_worker_heartbeat_with_its_limits() -> None:
+    """The long-running loop starts the worker heartbeat before polling, with the stall limit."""
     # two idle cycles sleep normally; the second sleep ends the loop
     with _worker_patches(_idle_executor(), sleep_effect=[None, _StopLoop]) as starter, pytest.raises(_StopLoop):
-        run_forever(settings=_settings(), poll_clock=poll_clock)
+        run_forever(settings=_settings())
     starter.assert_called_once()
     args, kwargs = starter.call_args
     assert args[0].name == "threader-worker-status.json"
     assert args[1] == 30
     assert kwargs["name"] == "worker-heartbeat"
-    assert kwargs["last_poll"] == poll_clock.last
-    assert poll_clock.marks >= 3
-    assert poll_clock.last() is not None
+    assert kwargs["stall_after_seconds"] == 600
+
+
+def test_the_heartbeat_reports_the_end_of_the_latest_cycle() -> None:
+    """last_poll returns the clock time taken after each finished cycle, starting at setup."""
+    start = datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc)
+    ticks = [start + timedelta(seconds=n) for n in range(10)]
+    seen: list[datetime | None] = []
+
+    def sleep_then_look(_seconds: float) -> None:
+        seen.append(starter.call_args.kwargs["last_poll"]())
+        if len(seen) == 2:
+            raise _StopLoop
+
+    with (
+        patch("red_team_prop_threader.worker.UtcClock") as clock_cls,
+        _worker_patches(_idle_executor(), sleep_effect=sleep_then_look) as starter,
+        pytest.raises(_StopLoop),
+    ):
+        clock_cls.return_value.now.side_effect = ticks
+        assert starter.call_args is None
+        run_forever(settings=_settings())
+
+    # setup takes tick 0; each finished cycle takes the next tick
+    assert seen == [ticks[1], ticks[2]]

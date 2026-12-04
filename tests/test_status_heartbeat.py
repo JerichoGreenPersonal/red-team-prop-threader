@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from red_team_prop_threader import status_heartbeat
-from red_team_prop_threader.status_heartbeat import PollClock, app_version, write_status, run_heartbeat_loop, worker_heartbeat_path, start_heartbeat_thread
+from red_team_prop_threader.status_heartbeat import app_version, write_status, run_heartbeat_loop, worker_heartbeat_path, start_heartbeat_thread
 
 
 def test_write_status_replaces_the_file(tmp_path: Path) -> None:
@@ -25,8 +25,21 @@ def test_write_status_replaces_the_file(tmp_path: Path) -> None:
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert record.host == "EAV1089717"
-    assert payload == {"status": "ok", "host": "EAV1089717", "version": "1.2.5", "pid": 42, "checked_at": "2026-10-30T17:00:00+00:00"}
+    assert payload == {"status": "ok", "reason": "", "host": "EAV1089717", "version": "1.2.5", "pid": 42, "checked_at": "2026-10-30T17:00:00+00:00"}
     assert list(tmp_path.glob(".threader-status.*.tmp")) == []
+
+
+def test_write_status_records_the_limits_in_a_stable_order(tmp_path: Path) -> None:
+    """The worker file carries both limits after the shared fields."""
+    path = tmp_path / "threader-worker-status.json"
+    now = datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc)
+
+    write_status(path, now=now, host="EAV1089717", version_text="1.4.0", pid=7, last_poll_at=now, stale_after_seconds=90, stall_after_seconds=600)
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert list(payload) == ["status", "reason", "host", "version", "pid", "checked_at", "stale_after_seconds", "last_poll_at", "stall_after_seconds"]
+    assert payload["stale_after_seconds"] == 90
+    assert payload["stall_after_seconds"] == 600
 
 
 def test_write_status_falls_back_to_a_direct_write_when_rename_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,6 +129,15 @@ def test_start_heartbeat_thread_is_skipped_when_disabled(tmp_path: Path) -> None
     thread_cls.assert_not_called()
 
 
+def test_start_heartbeat_thread_hands_the_stall_limit_to_the_loop(tmp_path: Path) -> None:
+    """The thread runs the loop with the caller's stall limit."""
+    with patch("red_team_prop_threader.status_heartbeat.threading.Thread") as thread_cls:
+        start_heartbeat_thread(tmp_path / "x.json", 30, name="worker-heartbeat", stall_after_seconds=600)
+    with patch("red_team_prop_threader.status_heartbeat.run_heartbeat_loop") as loop:
+        thread_cls.call_args.kwargs["target"]()
+    assert loop.call_args.kwargs["stall_after_seconds"] == 600
+
+
 def test_start_heartbeat_thread_starts_a_named_daemon(tmp_path: Path) -> None:
     """A positive interval starts one named daemon thread."""
     with patch("red_team_prop_threader.status_heartbeat.threading.Thread") as thread_cls:
@@ -159,30 +181,24 @@ def test_write_status_rejects_a_naive_last_poll(tmp_path: Path) -> None:
     assert list(tmp_path.glob(".x.*.tmp")) == []
 
 
-def test_poll_clock_starts_empty_and_remembers_the_latest_mark() -> None:
-    """Mark stores the instant and last returns it."""
-    clock = PollClock()
-    assert clock.last() is None
-    moment = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
-    clock.mark(moment)
-    assert clock.last() == moment
-
-
-def test_poll_clock_defaults_to_now_and_rejects_naive_times() -> None:
-    """Mark without an argument uses the current utc time."""
-    clock = PollClock()
-    clock.mark()
-    assert clock.last() is not None
-    assert clock.last().tzinfo is not None
-    with pytest.raises(ValueError, match="timezone-aware"):
-        clock.mark(datetime(2026, 12, 2, 17, 0))
-
-
 def test_loop_passes_the_last_poll_into_each_write(tmp_path: Path) -> None:
     """run_heartbeat_loop asks the callback for last_poll_at on every write."""
     path = tmp_path / "threader-worker-status.json"
     polled = datetime(2026, 12, 2, 16, 59, 30, tzinfo=timezone.utc)
     stop = threading.Event()
     with patch.object(stop, "wait", side_effect=lambda _seconds: stop.set() or True):
-        run_heartbeat_loop(path, 5, stop, last_poll=lambda: polled)
-    assert json.loads(path.read_text(encoding="utf-8"))["last_poll_at"] == "2026-12-02T16:59:30+00:00"
+        run_heartbeat_loop(path, 5, stop, last_poll=lambda: polled, stall_after_seconds=600)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["last_poll_at"] == "2026-12-02T16:59:30+00:00"
+    assert payload["stall_after_seconds"] == 600
+
+
+def test_loop_states_a_stale_limit_of_three_intervals(tmp_path: Path) -> None:
+    """Readers treat the writer as gone after three missed rewrites."""
+    path = tmp_path / "threader-status.json"
+    stop = threading.Event()
+    with patch.object(stop, "wait", side_effect=lambda _seconds: stop.set() or True):
+        run_heartbeat_loop(path, 30, stop)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["stale_after_seconds"] == 90
+    assert "stall_after_seconds" not in payload
