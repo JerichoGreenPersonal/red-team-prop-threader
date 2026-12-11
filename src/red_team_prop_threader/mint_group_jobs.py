@@ -36,6 +36,7 @@ __all__ = ("PreviewSlack", "make_mint_group_handler", "process_mint_group_job")
 
 _LOG = logging.getLogger(__name__)
 _MENTION_RE = re.compile(r"<@([UW][A-Z0-9]+)>")
+_SHOTGRID_ASSET_RE = re.compile(r"/detail/Asset/(\d+)")
 _LIVE_FOLDER = "slack_threads"
 _TEST_FOLDER = "slack_threads_test"
 _ALREADY_THREADED = "Already threaded"
@@ -78,6 +79,10 @@ class PreviewSlack:
     def get_user_info(self, user_id: str) -> dict[str, Any]:
         """Forward users.info."""
         return self._real.get_user_info(user_id)
+
+    def get_conversation_history(self, channel_id: str) -> tuple[dict[str, Any], ...]:
+        """Forward conversations.history."""
+        return self._real.get_conversation_history(channel_id)
 
     def post_message(self, channel_id: str, *, text: str, blocks: list[dict[str, Any]] | None = None, thread_ts: str | None = None) -> dict[str, Any]:
         """Record a post instead of sending it."""
@@ -225,12 +230,20 @@ class _Run:
             self.members = set()
 
         occupied = occupied_asset_ids(self.jobs_root, folder=self.folder)
+        in_channel = self._channel_threads({a.asset_id for a in job.assets if a.asset_id not in occupied})
         to_root: list[tuple[MintGroupAsset, _AssetOutcome]] = []
         to_share: list[tuple[MintGroupAsset, _AssetOutcome]] = []
         for asset, outcome in zip(job.assets, self.outcomes, strict=True):
             if asset.asset_id in occupied:
                 outcome.outcome = "skipped"
                 outcome.notes.append(_ALREADY_THREADED)
+            elif asset.asset_id in in_channel:
+                # A person threaded this asset by hand; record it so the spoke and index see it.
+                ts, permalink = in_channel[asset.asset_id]
+                outcome.outcome, outcome.permalink = "skipped", permalink
+                outcome.notes.append(_ALREADY_THREADED)
+                if self.persist:
+                    self._spoke(asset.asset_id, permalink, ts, channel_id=self.destination)
             elif asset.shared_thread_with is not None:
                 to_share.append((asset, outcome))
             else:
@@ -413,6 +426,32 @@ class _Run:
                         stamp_sent(self.jobs_root, outcome.asset_id, job.job_id)
                     except OSError as exc:
                         self.issues.append(f"sent.json not updated for {outcome.asset_id}: {exc}")
+
+    def _channel_threads(self, asset_ids: set[int]) -> dict[int, tuple[str, str]]:
+        """Find assets already threaded in the destination channel by their ShotGrid link.
+
+        Scans top-level channel messages, so a thread a person posted by hand still counts.
+        Runs before any post; if the scan fails the job fails, so nothing is duplicated.
+
+        Returns:
+            dict[int, tuple[str, str]]: asset id -> (message ts, permalink) for the first match.
+        """
+        if not asset_ids:
+            return {}
+        found: dict[int, tuple[str, str]] = {}
+        try:
+            for message in self.slack.get_conversation_history(self.destination):
+                haystack = json.dumps(message, ensure_ascii=False)
+                ts = str(message.get("ts") or "")
+                if not ts or "Asset:" not in haystack:
+                    continue
+                for match in _SHOTGRID_ASSET_RE.finditer(haystack):
+                    asset_id = int(match.group(1))
+                    if asset_id in asset_ids and asset_id not in found:
+                        found[asset_id] = (ts, self.slack.get_permalink(self.destination, ts))
+        except Exception as exc:
+            raise _JobFailedError(f"could not check channel for existing threads: {exc}") from exc
+        return found
 
     def _post(
         self,
