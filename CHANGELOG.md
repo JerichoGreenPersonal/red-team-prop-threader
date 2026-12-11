@@ -6,6 +6,13 @@ Use the `/bumpversion` skill to update this file and the version.toml file and m
 /bumpversion <major|minor|patch> include all updates in the branch.
 ```
 
+## [1.4.1] - 2026-12-11
+
+mint jobs now skip assets that someone already threaded in the channel, avoiding duplicate Slack threads.
+
+### fixed
+- mint_group_jobs: skip minting an asset when a thread for its ShotGrid link already exists in the target channel.
+
 ## [1.4.0] - 2026-12-04
 
 the status files now state their own limits, and the watchdog alerts when the worker is running but stuck. before this, a hung worker passed the watchdog because only the process was checked, and every reader hardcoded how old a file could get.
