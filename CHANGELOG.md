@@ -6,6 +6,14 @@ Use the `/bumpversion` skill to update this file and the version.toml file and m
 /bumpversion <major|minor|patch> include all updates in the branch.
 ```
 
+## [1.4.2] - 2026-12-11
+
+the watchdog now records when the web app and worker were first seen missing, and its slack messages say how long an outage has lasted. local runs keep the previous log in logs\archive on restart instead of deleting it, so a crash can still be read after a restart.
+
+### added
+- watchdog: writes webMissingSince, workerMissingSince, and downSince to the state file. down and recovery alerts include the start time.
+- run-local: archives each service log to local\logs\archive on restart and keeps the newest 20.
+
 ## [1.4.1] - 2026-12-11
 
 mint jobs now skip assets that someone already threaded in the channel, avoiding duplicate Slack threads.
