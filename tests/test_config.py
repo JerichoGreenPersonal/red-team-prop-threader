@@ -36,6 +36,8 @@ _ENV_KEYS = (
     "PRIMARY_ASSET_INDEX_CHANNEL_ID",
     "PRIMARY_ASSET_INDEX_CANVAS_ID",
     "REVIEWPREP_EXTERNAL_LINKS_ROOT",
+    "STATUS_HEARTBEAT_SECONDS",
+    "WORKER_STALL_SECONDS",
 )
 
 
@@ -332,6 +334,49 @@ def test_settings_rejects_web_port_outside_bounds(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("WEB_PORT", value)
 
     with pytest.raises(ConfigurationError, match="WEB_PORT"):
+        Settings.from_env()
+
+
+def test_status_heartbeat_seconds_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """STATUS_HEARTBEAT_SECONDS defaults to 0 so only EAV writes the share status file."""
+    _set_required(monkeypatch)
+    monkeypatch.delenv("STATUS_HEARTBEAT_SECONDS", raising=False)
+    assert Settings.from_env().status_heartbeat_seconds == 0
+
+
+def test_status_heartbeat_seconds_can_be_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """STATUS_HEARTBEAT_SECONDS of 30 turns the share status file on (EAV setting)."""
+    _set_required(monkeypatch)
+    monkeypatch.setenv("STATUS_HEARTBEAT_SECONDS", "30")
+    assert Settings.from_env().status_heartbeat_seconds == 30
+
+
+def test_status_heartbeat_seconds_zero_disables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """STATUS_HEARTBEAT_SECONDS of 0 disables the share status file."""
+    _set_required(monkeypatch)
+    monkeypatch.setenv("STATUS_HEARTBEAT_SECONDS", "0")
+    assert Settings.from_env().status_heartbeat_seconds == 0
+
+
+def test_worker_stall_seconds_defaults_to_ten_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WORKER_STALL_SECONDS defaults to 600."""
+    _set_required(monkeypatch)
+    assert Settings.from_env().worker_stall_seconds == 600
+
+
+def test_worker_stall_seconds_can_be_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    """EAV can raise the stuck limit for long batches."""
+    _set_required(monkeypatch)
+    monkeypatch.setenv("WORKER_STALL_SECONDS", "1800")
+    assert Settings.from_env().worker_stall_seconds == 1800
+
+
+@pytest.mark.parametrize("value", ["0", "abc"])
+def test_worker_stall_seconds_must_be_a_positive_integer(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """A zero or non-numeric stuck limit is a configuration error."""
+    _set_required(monkeypatch)
+    monkeypatch.setenv("WORKER_STALL_SECONDS", value)
+    with pytest.raises(ConfigurationError, match="WORKER_STALL_SECONDS"):
         Settings.from_env()
 
 

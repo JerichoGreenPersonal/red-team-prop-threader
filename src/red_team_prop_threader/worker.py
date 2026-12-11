@@ -14,6 +14,7 @@ from red_team_prop_threader.leases import ChannelLeaseRepository
 from red_team_prop_threader.repositories import Repositories
 from red_team_prop_threader.slack_gateway import SlackGateway
 from red_team_prop_threader.mint_group_jobs import make_mint_group_handler
+from red_team_prop_threader.status_heartbeat import worker_heartbeat_path, start_heartbeat_thread
 from red_team_prop_threader.thread_message_jobs import drain_thread_message_inbox
 
 
@@ -50,6 +51,16 @@ def run_forever(*, settings: Settings | None = None, once: bool = False) -> None
     clock = UtcClock()
     jobs_root = Path(cfg.reviewprep_external_links_root)
     mint_handler = make_mint_group_handler(slack=slack, engine=engine, jobs_root=jobs_root, team_id=cfg.slack_people_team_id)
+    # the heartbeat thread only reads this slot; one assignment per cycle needs no lock
+    last_cycle = [clock.now()]
+    if not once:
+        start_heartbeat_thread(
+            worker_heartbeat_path(cfg.reviewprep_external_links_root),
+            cfg.status_heartbeat_seconds,
+            name="worker-heartbeat",
+            last_poll=lambda: last_cycle[0],
+            stall_after_seconds=cfg.worker_stall_seconds,
+        )
 
     while True:
         worked = False
@@ -67,6 +78,7 @@ def run_forever(*, settings: Settings | None = None, once: bool = False) -> None
         except Exception:
             _LOG.exception("drain_thread_message_inbox failed")
 
+        last_cycle[0] = clock.now()
         if once:
             return
         if not worked:

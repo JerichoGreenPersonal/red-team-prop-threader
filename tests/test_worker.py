@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+from datetime import datetime, timezone, timedelta
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from red_team_prop_threader.jobs import ExecutionResult
 from red_team_prop_threader.config import Settings
@@ -10,8 +15,13 @@ from red_team_prop_threader.worker import UtcClock, main, run_forever
 from red_team_prop_threader.repositories import BatchStatus
 
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
 def _settings() -> Settings:
     return Settings(
+        status_heartbeat_seconds=30,
         slack_bot_token="xoxb-test",
         slack_signing_secret="secret",
         slack_app_token="xapp-test",
@@ -114,3 +124,76 @@ def test_run_forever_passes_mint_handler() -> None:
 
     assert make_handler.call_args.kwargs["team_id"] == "T0297NTAU"
     assert drain.call_args.kwargs["mint_handler"] is handler
+
+
+class _StopLoop(Exception):
+    """raised by the patched sleep to end the worker loop."""
+
+
+@contextmanager
+def _worker_patches(executor: MagicMock, *, sleep_effect: object = None) -> Iterator[MagicMock]:
+    """Patch every collaborator of run_forever and yield the heartbeat starter mock."""
+    with (
+        patch("red_team_prop_threader.worker.build_engine", return_value=MagicMock()),
+        patch("red_team_prop_threader.worker.session_scope") as session_scope,
+        patch("red_team_prop_threader.worker.SlackGateway.from_settings"),
+        patch("red_team_prop_threader.worker.BatchExecutor", return_value=executor),
+        patch("red_team_prop_threader.worker.Repositories.from_session"),
+        patch("red_team_prop_threader.worker.ChannelLeaseRepository"),
+        patch("red_team_prop_threader.worker.drain_thread_message_inbox"),
+        patch("red_team_prop_threader.worker.time.sleep", side_effect=sleep_effect),
+        patch("red_team_prop_threader.worker.start_heartbeat_thread") as starter,
+    ):
+        session_scope.return_value.__enter__.return_value = MagicMock()
+        session_scope.return_value.__exit__.return_value = None
+        yield starter
+
+
+def _idle_executor() -> MagicMock:
+    executor = MagicMock()
+    executor.run_once.return_value = None
+    return executor
+
+
+def test_run_forever_once_does_not_start_the_heartbeat() -> None:
+    """A one-shot run writes no heartbeat thread."""
+    with _worker_patches(_idle_executor()) as starter:
+        run_forever(settings=_settings(), once=True)
+    starter.assert_not_called()
+
+
+def test_run_forever_starts_the_worker_heartbeat_with_its_limits() -> None:
+    """The long-running loop starts the worker heartbeat before polling, with the stall limit."""
+    # two idle cycles sleep normally; the second sleep ends the loop
+    with _worker_patches(_idle_executor(), sleep_effect=[None, _StopLoop]) as starter, pytest.raises(_StopLoop):
+        run_forever(settings=_settings())
+    starter.assert_called_once()
+    args, kwargs = starter.call_args
+    assert args[0].name == "threader-worker-status.json"
+    assert args[1] == 30
+    assert kwargs["name"] == "worker-heartbeat"
+    assert kwargs["stall_after_seconds"] == 600
+
+
+def test_the_heartbeat_reports_the_end_of_the_latest_cycle() -> None:
+    """last_poll returns the clock time taken after each finished cycle, starting at setup."""
+    start = datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc)
+    ticks = [start + timedelta(seconds=n) for n in range(10)]
+    seen: list[datetime | None] = []
+
+    def sleep_then_look(_seconds: float) -> None:
+        seen.append(starter.call_args.kwargs["last_poll"]())
+        if len(seen) == 2:
+            raise _StopLoop
+
+    with (
+        patch("red_team_prop_threader.worker.UtcClock") as clock_cls,
+        _worker_patches(_idle_executor(), sleep_effect=sleep_then_look) as starter,
+        pytest.raises(_StopLoop),
+    ):
+        clock_cls.return_value.now.side_effect = ticks
+        assert starter.call_args is None
+        run_forever(settings=_settings())
+
+    # setup takes tick 0; each finished cycle takes the next tick
+    assert seen == [ticks[1], ticks[2]]

@@ -6,6 +6,39 @@ Use the `/bumpversion` skill to update this file and the version.toml file and m
 /bumpversion <major|minor|patch> include all updates in the branch.
 ```
 
+## [1.4.0] - 2026-12-04
+
+the status files now state their own limits, and the watchdog alerts when the worker is running but stuck. before this, a hung worker passed the watchdog because only the process was checked, and every reader hardcoded how old a file could get.
+
+### added
+- status: each status file writes reason and stale_after_seconds (three heartbeat intervals). the worker file also writes stall_after_seconds from the new WORKER_STALL_SECONDS setting (default 600).
+- watchdog: reads threader-worker-status.json every run. a missing or stale file, or a worker whose last finished cycle is older than the stall limit, counts as a failed check. a stuck-only failure posts STUCK instead of DOWN. the watchdog does not restart anything.
+
+### changed
+- worker: the last finished cycle is kept in one slot that the heartbeat thread reads, replacing the PollClock class and the test-only poll_clock argument.
+
+## [1.3.1] - 2026-12-04
+
+the status heartbeat is now off unless a machine opts in, so dev and laptop runs cannot overwrite the production status files. heartbeat writes also survive a share that refuses the temp-file rename.
+
+### changed
+- status: STATUS_HEARTBEAT_SECONDS now defaults to 0 (off). the eav host must set STATUS_HEARTBEAT_SECONDS=30 in .env to keep writing threader-status.json and threader-worker-status.json.
+
+### fixed
+- status: when the share refuses the rename of the temp file, the heartbeat writes the status file directly and removes the temp file, instead of failing the write.
+
+## [1.3.0] - 2026-12-02
+
+the threader now writes status heartbeats to the r: share, starts at logon when it is down, and the watchdog alerts when the worker is missing.
+
+### added
+- status: the web and worker write threader-status.json and threader-worker-status.json to SG_Card_Links every 30 seconds (STATUS_HEARTBEAT_SECONDS, 0 disables). the worker file includes last_poll_at.
+- ops: bin/ensure-threader.ps1 starts the web and worker at logon when either is down. bin/register-threader-tasks.ps1 registers the logon and watchdog tasks.
+- ops: bin/threader-health.ps1 shares health checks between the watchdog and the logon start.
+
+### changed
+- watchdog: alerts when the worker process is missing as well as when /healthz fails. WATCHDOG_WORKER_PATTERN overrides the match.
+
 ## [1.2.5] - 2026-10-30
 
 canvas indexing no longer writes the latest marker, and mint jobs index into an os requests canvas.

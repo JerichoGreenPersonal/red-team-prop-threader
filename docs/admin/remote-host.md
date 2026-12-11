@@ -94,6 +94,30 @@ local\logs\web.log
 local\logs\worker.log
 ```
 
+## Status on the R: share and starting at logon
+
+The web app and the worker each write a small status file to the `SG_Card_Links` folder on the R: share (`REVIEWPREP_EXTERNAL_LINKS_ROOT`): `threader-status.json` from the web process and `threader-worker-status.json` from the worker. Each file is rewritten every `STATUS_HEARTBEAT_SECONDS`. The default is `0` (off), so dev and laptop runs never overwrite the production status. Set `STATUS_HEARTBEAT_SECONDS=30` in `.env` on the always-on host only. Other tools read these files to show whether the Threader is up.
+
+Each file states its own limits, so readers don't hardcode them:
+
+- `stale_after_seconds` is three heartbeat intervals (90 at 30). An older file means its process is gone.
+- The worker file also has `last_poll_at` (end of the last finished work cycle) and `stall_after_seconds` (`WORKER_STALL_SECONDS`, default `600`). When `checked_at` minus `last_poll_at` is more than that limit, the worker is running but stuck. Raise `WORKER_STALL_SECONDS` if real batches take longer than 10 minutes.
+
+Register the logon task and the watchdog task once per machine:
+
+```powershell
+.\bin\register-threader-tasks.ps1 -WatchdogCredential (Get-Credential)
+```
+
+The script uses the path of the checkout it lives in, so it works for a clone under `Documents\GitHub`, not only `C:\Apps`. It creates two tasks under `\PropThreader\`:
+
+- **Ensure** runs `bin\ensure-threader.ps1` about 30 seconds after you log on, as the logged-on user, with `-ExecutionPolicy Bypass`. If the web app or the worker is down, it restarts the whole stack (web too, even when only the worker is down). It only fires when someone is logged in.
+- **Watchdog** runs `bin\watchdog.ps1` every 5 minutes. It does not need anyone logged in, so a Slack alert can still fire after a reboot. It needs the account password, which is why you pass a credential. It alerts when `/healthz` fails, when the worker process is missing, and when the worker status file is missing, stale, or shows a stuck worker.
+
+The watchdog finds the worker by matching process names and command lines against `prop-threader-worker`. Set `WATCHDOG_WORKER_PATTERN` in `.env` to use a different match.
+
+If you already created the manual tasks described below (`RED Team Prop Threader` and `RED Team Prop Threader Watchdog`), delete them before you run the registration script. Otherwise two copies of each run, and the alerts can post twice.
+
 ## Auto-start on boot (recommended)
 
 Use Task Scheduler so the stack comes back after reboot without an interactive RDP session.
@@ -130,11 +154,13 @@ Defaults (override in `.env`):
 | `WATCHDOG_HEALTH_URL` | `http://127.0.0.1:3000/healthz` |
 | `WATCHDOG_FAIL_THRESHOLD` | `2` (~10 min at 5-minute schedule) |
 | `WATCHDOG_HEARTBEAT_HOUR` | `9` (local machine clock; set the host to Pacific / `America/Los_Angeles`) |
+| `WATCHDOG_WORKER_PATTERN` | `prop-threader-worker` (matched against process names and command lines) |
 
 Behavior:
 
-- Polls `/healthz` every run
-- Posts one DOWN message after consecutive failures reach the threshold
+- Polls `/healthz`, checks for the worker process, and reads the worker status file (`REVIEWPREP_EXTERNAL_LINKS_ROOT\threader-worker-status.json`) every run
+- Posts one DOWN message after consecutive failures reach the threshold. When the only problem is a stuck worker, the message says STUCK instead. The watchdog never restarts anything; a stuck worker needs a look before `run-local.ps1`, because a restart can cut a batch off halfway.
+- A missing or stale worker status file counts as a failure, which also catches a host that lost `STATUS_HEARTBEAT_SECONDS=30`
 - Posts one UP message when health returns after a down alert
 - Posts one daily heartbeat when healthy, local hour >= heartbeat hour, and no heartbeat yet today
 - State: `local\watchdog-state.json`
