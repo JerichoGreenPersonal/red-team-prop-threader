@@ -69,13 +69,41 @@ function Stop-OrphanPropThreaderProcesses {
     }
 }
 
+$LogArchiveKeep = 20
+
+function Archive-ServiceLog([string]$Name, [string]$LogFile) {
+    # Keep the previous run's log in logs\archive so a crash can still be read
+    # after a restart. The live log starts empty, so stale socket-mode crashes
+    # are not mistaken for current failures.
+    $archiveDir = Join-Path $logDir "archive"
+    if (Test-Path $LogFile) {
+        New-Item -ItemType Directory -Force -Path $archiveDir | Out-Null
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $dest = Join-Path $archiveDir "$Name-$stamp.log"
+        $n = 1
+        while (Test-Path $dest) {
+            $dest = Join-Path $archiveDir "$Name-$stamp-$n.log"
+            $n++
+        }
+        try {
+            Move-Item -Path $LogFile -Destination $dest
+        }
+        catch {
+            Write-Warning "could not archive $LogFile ($($_.Exception.Message)); appending to it"
+        }
+    }
+    # keep only the newest archives for this service
+    Get-ChildItem -Path $archiveDir -Filter "$Name-*.log" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip $LogArchiveKeep |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 function Start-OwnedProcess([string]$Name, [string]$Command) {
     $logFile = Join-Path $logDir "$Name.log"
     $pidFile = Join-Path $pidDir "$Name.pid"
-    # replace prior log so stale socket-mode crashes are not mistaken for current failures
-    if (Test-Path $logFile) {
-        Remove-Item $logFile -Force -ErrorAction SilentlyContinue
-    }
+    Archive-ServiceLog -Name $Name -LogFile $logFile
+    Add-Content -Path $logFile -Value "=== $Name starting $(Get-Date -Format o) ===" -Encoding utf8
     $proc = Start-Process -FilePath "powershell" -ArgumentList @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
